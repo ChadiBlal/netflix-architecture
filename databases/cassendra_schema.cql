@@ -2,6 +2,8 @@
 -- Netflix data layer - Cassandra schema (keyspace netflix_ops)
 -- Run: cqlsh -f 01-schema.cql
 --
+-- Same 3 tables as the group slide "NoSQL model: wide-column tables".
+--
 -- Rules followed:
 --   * One table per query (query-first modeling)
 --   * No joins, no foreign keys: ids come from PostgreSQL
@@ -81,40 +83,3 @@ CREATE TABLE IF NOT EXISTS playback_events (
       'compaction_window_unit': 'DAYS',
       'compaction_window_size': 1}
   AND comment = 'Raw playback events, 90 days';
-
--- ------------------------------------------------------------
--- 4) user_activity : searches, My List changes, opened details
---    Serves: personalization inputs and analytics
---    Partition = (profile, day). Retention: 180 days.
--- ------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS user_activity (
-    profile_id    bigint,
-    day           date,
-    activity_ts   timestamp,
-    activity_type text,           -- search | add_to_list | remove_from_list | open_details
-    title_id      bigint,
-    details       map<text, text>,
-    PRIMARY KEY ((profile_id, day), activity_ts, activity_type)
-) WITH CLUSTERING ORDER BY (activity_ts DESC, activity_type ASC)
-  AND default_time_to_live = 15552000         -- 180 days
-  AND compaction = {
-      'class': 'TimeWindowCompactionStrategy',
-      'compaction_window_unit': 'DAYS',
-      'compaction_window_size': 1}
-  AND comment = 'User activity, 180 days';
-
--- ------------------------------------------------------------
--- 5) title_daily_stats : views per title and day (counters)
---    Serves: "popular titles" and admin dashboards
---    Counter tables cannot hold other column types and cannot
---    use TTL. Counters are not idempotent: a retry can count
---    twice, so use them for statistics only, never for billing.
--- ------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS title_daily_stats (
-    title_id    bigint,
-    day         date,
-    views       counter,
-    completions counter,
-    PRIMARY KEY ((title_id), day)
-) WITH CLUSTERING ORDER BY (day DESC)
-  AND comment = 'Daily view counters per title';
