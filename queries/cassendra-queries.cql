@@ -1,88 +1,69 @@
--- Main queries. Run in cqlsh to test: cqlsh -f 03-queries.cql
--- In the backend these are PREPARED statements: replace values by ?.
--- Every query below hits ONE partition (no scatter-gather).
+-- =====================================================================
+-- GENERAL queries for the backend (prepared statements).
+-- Each ? is filled by the application. This file is a REFERENCE: cqlsh cannot
+-- run a ? directly. To test with real values, use 03-queries.cql.
+-- Every query reads ONE partition (the full partition key is always given).
+-- =====================================================================
 
 USE netflix_ops;
 
--- ===== Q1. Continue Watching row  (GET /api/continue-watching)
--- Consistency: LOCAL_QUORUM (the user must see the position just saved)
--- Backend then keeps rows with completed = false and pct > 0,
--- sorts by last_watched_at desc, and joins title data from PostgreSQL.
-CONSISTENCY LOCAL_QUORUM;
+-- Q1  Continue Watching row (consistency LOCAL_QUORUM)
+--     params: profile_id
 SELECT title_id, episode_id, pct, position_seconds, completed, last_watched_at
 FROM viewing_progress
-WHERE profile_id = 1;
+WHERE profile_id = ?;
 
--- ===== Q2. Resume position of one title (Resume button)
+-- Q2  Resume position of one title (LOCAL_QUORUM)
+--     params: profile_id, title_id
 SELECT pct, position_seconds, duration_seconds, last_watched_at
 FROM viewing_progress
-WHERE profile_id = 1 AND title_id = 3;
+WHERE profile_id = ? AND title_id = ?;
 
--- ===== Q3. Save progress (POST /api/playback/progress, done by the Flink job)
--- USING TIMESTAMP = event time in microseconds, so an older event
--- replayed late cannot overwrite a newer position.
--- Consistency: LOCAL_QUORUM. Naturally idempotent (same key = same row).
-INSERT INTO viewing_progress (profile_id, title_id, pct, position_seconds, duration_seconds, completed, last_watched_at)
-VALUES (1, 3, 40.0, 2880, 7200, false, '2026-11-14 21:10:00+0000')
-USING TIMESTAMP 1794690600000000;
+-- Q3  Save progress (LOCAL_QUORUM). Last ? = event time in microseconds
+--     params: profile_id, title_id, episode_id, pct, position_seconds,
+--             duration_seconds, completed, last_watched_at, timestamp
+INSERT INTO viewing_progress (profile_id, title_id, episode_id, pct, position_seconds,
+                              duration_seconds, completed, last_watched_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+USING TIMESTAMP ?;
 
--- ===== Q4. Viewing history, newest first, one month per page
--- Consistency: LOCAL_ONE (a slightly stale history page is acceptable)
-CONSISTENCY LOCAL_ONE;
+-- Q4  Viewing history of one month, newest first (LOCAL_ONE)
+--     params: profile_id, month_bucket ('YYYY-MM'), limit
 SELECT watched_on, title_id, pct, completed, device
 FROM viewing_history
-WHERE profile_id = 1 AND month_bucket = '2026-11'
-LIMIT 20;
+WHERE profile_id = ? AND month_bucket = ?
+LIMIT ?;
 
--- Next page = previous month (the backend decrements month_bucket
--- until it has enough rows)
-SELECT watched_on, title_id, pct, completed, device
-FROM viewing_history
-WHERE profile_id = 1 AND month_bucket = '2026-10'
-LIMIT 20;
+-- Q5  Record a history entry (LOCAL_QUORUM; same day and title = update)
+--     params: profile_id, month_bucket, watched_on, title_id, episode_id,
+--             pct, completed, last_watched_at, device
+INSERT INTO viewing_history (profile_id, month_bucket, watched_on, title_id, episode_id,
+                             pct, completed, last_watched_at, device)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
 
--- ===== Q5. Record a history entry (same key per day = update)
-CONSISTENCY LOCAL_QUORUM;
-INSERT INTO viewing_history (profile_id, month_bucket, watched_on, title_id, pct, completed, last_watched_at, device)
-VALUES (1, '2026-11', '2026-11-14', 3, 40.0, false, '2026-11-14 21:10:00+0000', 'web');
-
--- ===== Q6. Raw events of one profile on one day (debug / analytics)
-CONSISTENCY LOCAL_ONE;
+-- Q6  Raw events of one profile on one day (LOCAL_ONE)
+--     params: profile_id, day, limit
 SELECT event_ts, title_id, event_type, pct, position_seconds
 FROM playback_events
-WHERE profile_id = 1 AND day = '2026-11-14'
-LIMIT 100;
+WHERE profile_id = ? AND day = ?
+LIMIT ?;
 
--- Time range inside a day (clustering key range)
+-- Q6b Events inside a time range of one day
+--     params: profile_id, day, from_ts, to_ts
 SELECT event_ts, event_type, pct
 FROM playback_events
-WHERE profile_id = 1 AND day = '2026-11-14'
-  AND event_ts >= '2026-11-14 21:00:00+0000'
-  AND event_ts <= '2026-11-14 21:30:00+0000';
+WHERE profile_id = ? AND day = ? AND event_ts >= ? AND event_ts <= ?;
 
--- ===== Q7. Write one event. Consistency LOCAL_ONE: losing one
--- progress tick is harmless, speed matters more.
-INSERT INTO playback_events (profile_id, day, event_ts, title_id, event_type, pct, position_seconds, device)
-VALUES (1, '2026-11-14', '2026-11-14 21:10:00+0000', 3, 'progress', 40.0, 2880, 'web');
+-- Q7  Write one event (LOCAL_ONE)
+--     params: profile_id, day, event_ts, title_id, event_type,
+--             pct, position_seconds, device
+INSERT INTO playback_events (profile_id, day, event_ts, title_id, event_type,
+                             pct, position_seconds, device)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?);
 
--- ===== Q8. User activity of one day, and a write
-SELECT activity_ts, activity_type, title_id, details
-FROM user_activity
-WHERE profile_id = 1 AND day = '2026-11-14';
-
-INSERT INTO user_activity (profile_id, day, activity_ts, activity_type, title_id, details)
-VALUES (1, '2026-11-14', '2026-11-14 21:20:00+0000', 'search', null, {'query': 'drama'});
-
--- ===== Q9. Count a view, and read the last 7 days of a title
-UPDATE title_daily_stats SET views = views + 1 WHERE title_id = 3 AND day = '2026-11-14';
-
-SELECT day, views, completions
-FROM title_daily_stats
-WHERE title_id = 3 AND day >= '2026-11-08';
-
--- ===== Q10. Delete a profile's progress (when the profile is deleted in PostgreSQL)
--- Whole-partition delete = one tombstone. History, events and activity
--- are bucketed, so a cleanup job deletes them bucket by bucket (or lets
--- the TTL remove events and activity).
--- DELETE FROM viewing_progress WHERE profile_id = 3;
--- DELETE FROM viewing_history  WHERE profile_id = 3 AND month_bucket = '2026-11';
+-- Q10 Delete a profile's progress (when the profile is deleted in PostgreSQL)
+--     params: profile_id
+DELETE FROM viewing_progress WHERE profile_id = ?;
+-- History: one delete per month bucket
+--     params: profile_id, month_bucket
+DELETE FROM viewing_history WHERE profile_id = ? AND month_bucket = ?;
