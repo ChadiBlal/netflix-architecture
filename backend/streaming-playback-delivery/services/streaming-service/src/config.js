@@ -8,6 +8,8 @@ module.exports = {
   isProd,
   port: Number(env.PORT || 5002),
   jwtSecret: env.JWT_SECRET || 'dev-only-secret-change-me',
+  databaseUrl: env.DATABASE_URL || 'postgres://postgres@localhost:5432/netflix_v2',
+  searchCacheSeconds: Number(env.SEARCH_CACHE_SECONDS || 300), // Redis search cache: 5 min
   redisUrl: env.REDIS_URL || 'redis://localhost:6379',
   kafkaBrokers: (env.KAFKA_BROKERS || 'localhost:9092').split(',').map(x => x.trim()).filter(Boolean),
   kafkaClientId: env.KAFKA_CLIENT_ID || 'streaming-playback-service',

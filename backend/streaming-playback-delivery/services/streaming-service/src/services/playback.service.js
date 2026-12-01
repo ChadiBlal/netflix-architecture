@@ -7,7 +7,35 @@ const events = require('./event.service');
 
 const sessionKey = id => `playback:session:${id}`;
 const activeKey = userId => `playback:active:${userId}`;
-const continueKey = userId => `continue-watching:${userId}`;
+// Redis "Continue Watching" (design slide):
+//   watch:user:<userId>:movie:<movieId>  HASH       movie_id, position_seconds, duration_seconds, status (+ profile_id, updated_at)
+//   continue:user:<userId>               SORTED SET member = movieId, score = last update (epoch seconds) -> ZREVRANGE = newest first
+//   both keys expire after 7 days (604800 s)
+const watchKey = (userId, movieId) => `watch:user:${userId}:movie:${movieId}`;
+const recentKey = userId => `continue:user:${userId}`;
+const CONTINUE_TTL_SECONDS = 7 * 24 * 60 * 60;
+
+async function saveProgress(userId, session, { positionSeconds, durationSeconds, status }) {
+  const now = Date.now();
+  const duration = durationSeconds ?? session.durationSeconds;
+  await redis.multi()
+    .hset(watchKey(userId, session.videoId), {
+      movie_id: session.videoId,
+      position_seconds: Math.round(positionSeconds),
+      duration_seconds: duration ? Math.round(duration) : '',
+      status,
+      profile_id: session.profileId || '',
+      updated_at: new Date(now).toISOString()
+    })
+    .expire(watchKey(userId, session.videoId), CONTINUE_TTL_SECONDS)
+    .zadd(recentKey(userId), Math.floor(now / 1000), session.videoId)
+    .expire(recentKey(userId), CONTINUE_TTL_SECONDS)
+    .exec();
+}
+
+async function removeProgress(userId, movieId) {
+  await redis.multi().del(watchKey(userId, movieId)).zrem(recentKey(userId), movieId).exec();
+}
 const START_SCRIPT = `
   local key = KEYS[1]
   local now = tonumber(ARGV[1])
@@ -92,13 +120,11 @@ async function progress(userId, playbackSessionId, input) {
     lastProgressAt: new Date(now).toISOString()
   };
   await redis.set(sessionKey(playbackSessionId), JSON.stringify(updated), 'EX', config.playbackSessionTtlSeconds);
-  const item = {
-    playbackSessionId, userId, profileId: session.profileId, videoId: session.videoId,
-    positionSeconds: input.positionSeconds, durationSeconds: input.durationSeconds ?? session.durationSeconds,
-    updatedAt: updated.lastProgressAt
-  };
-  await redis.hset(continueKey(userId), session.videoId, JSON.stringify(item));
-  await redis.expire(continueKey(userId), 60 * 60 * 24 * 30);
+  await saveProgress(userId, session, {
+    positionSeconds: input.positionSeconds,
+    durationSeconds: input.durationSeconds,
+    status: input.type === 'pause' ? 'paused' : 'playing'
+  });
   const event = await events.emit({
     ...session, type: input.type || 'progress',
     positionSeconds: input.positionSeconds,
@@ -120,14 +146,13 @@ async function activity(userId, playbackSessionId, input) {
 async function stop(userId, playbackSessionId, input = {}) {
   const session = await getOwnedSession(userId, playbackSessionId);
   if (input.ended) {
-    await redis.hdel(continueKey(userId), session.videoId);
+    await removeProgress(userId, session.videoId);
   } else if (Number.isFinite(input.positionSeconds)) {
-    const item = {
-      playbackSessionId, userId, profileId: session.profileId, videoId: session.videoId,
-      positionSeconds: input.positionSeconds, durationSeconds: input.durationSeconds ?? session.durationSeconds,
-      updatedAt: new Date().toISOString()
-    };
-    await redis.hset(continueKey(userId), session.videoId, JSON.stringify(item));
+    await saveProgress(userId, session, {
+      positionSeconds: input.positionSeconds,
+      durationSeconds: input.durationSeconds,
+      status: 'paused'
+    });
   }
   await events.emit({
     ...session, type: input.ended ? 'ended' : 'stop',
@@ -139,8 +164,26 @@ async function stop(userId, playbackSessionId, input = {}) {
   return { stopped: true };
 }
 
-async function listContinueWatching(userId) {
-  const values = await redis.hvals(continueKey(userId));
-  return values.map(v => JSON.parse(v)).sort((a,b) => new Date(b.updatedAt) - new Date(a.updatedAt));
+async function listContinueWatching(userId, limit = 20) {
+  const ids = await redis.zrevrange(recentKey(userId), 0, limit - 1); // newest first
+  if (!ids.length) return [];
+  const pipe = redis.pipeline();
+  ids.forEach(id => pipe.hgetall(watchKey(userId, id)));
+  const rows = await pipe.exec();
+  const items = [];
+  const expired = [];
+  rows.forEach(([err, h], i) => {
+    if (err || !h || !h.movie_id) { expired.push(ids[i]); return; }
+    items.push({
+      videoId: h.movie_id,
+      profileId: h.profile_id || null,
+      positionSeconds: Number(h.position_seconds),
+      durationSeconds: h.duration_seconds ? Number(h.duration_seconds) : null,
+      status: h.status,
+      updatedAt: h.updated_at
+    });
+  });
+  if (expired.length) await redis.zrem(recentKey(userId), ...expired); // hash expired: prune the index
+  return items;
 }
 module.exports = { start, getOwnedSession, progress, activity, stop, listContinueWatching };

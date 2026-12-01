@@ -9,23 +9,23 @@ const server = app.listen(config.port, () => {
   console.log(`[account-service] listening on :${config.port}`);
 });
 
-// Background worker: renews / expires subscriptions and cleans old refresh tokens.
+// Background worker: expires finished subscriptions and cleans old refresh tokens.
 let timer;
-if (config.runRenewalWorker) {
+if (config.runExpiryWorker) {
   let running = false;
   timer = setInterval(async () => {
     if (running) return;
     running = true;
     try {
-      const n = await billing.processRenewals();
-      if (n) console.log(`[renewals] processed ${n} subscription(s)`);
+      const n = await billing.processExpirations();
+      if (n) console.log(`[expiry] expired ${n} subscription(s)`);
       await tokens.purgeExpired();
     } catch (e) {
-      console.error('[renewals] failed:', e.message);
+      console.error('[expiry] failed:', e.message);
     } finally {
       running = false;
     }
-  }, config.renewalIntervalMs);
+  }, config.expiryIntervalMs);
 }
 
 async function shutdown() {

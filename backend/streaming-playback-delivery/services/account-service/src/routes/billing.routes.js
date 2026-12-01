@@ -24,29 +24,18 @@ router.patch('/me/subscription', requireAuth, asyncHandler(async (req, res) => {
 router.delete('/me/subscription', requireAuth, asyncHandler(async (req, res) => {
   res.json({ subscription: await billing.cancel(req.user.id) });
 }));
-router.post('/me/subscription/resume', requireAuth, asyncHandler(async (req, res) => {
-  res.json({ subscription: await billing.resume(req.user.id) });
-}));
 
 // Can this user stream, and at what quality? (cached in Redis)
 router.get('/me/entitlement', requireAuth, asyncHandler(async (req, res) => {
   res.json({ entitlement: await entitlement.get(req.user.id) });
 }));
 
-// ---- payment methods
+// ---- payment methods (cards are validated, never stored: see billing.service.js)
 router.get('/me/payment-methods', requireAuth, asyncHandler(async (req, res) => {
   res.json({ paymentMethods: await billing.listMethods(req.user.id) });
 }));
 router.post('/me/payment-methods', requireAuth, asyncHandler(async (req, res) => {
   res.status(201).json({ paymentMethod: await billing.addMethod(req.user.id, s.addMethod.parse(req.body)) });
-}));
-router.put('/me/payment-methods/:id/default', requireAuth, asyncHandler(async (req, res) => {
-  await billing.setDefaultMethod(req.user.id, s.idParam.parse(req.params).id);
-  res.json({ paymentMethods: await billing.listMethods(req.user.id) });
-}));
-router.delete('/me/payment-methods/:id', requireAuth, asyncHandler(async (req, res) => {
-  await billing.removeMethod(req.user.id, s.idParam.parse(req.params).id);
-  res.status(204).end();
 }));
 
 // ---- payment history (processing log). /me/invoices is kept as an alias.

@@ -9,7 +9,6 @@ const { addDays } = require('../utils/dates');
 const users = require('../repositories/users.repo');
 const tokens = require('../repositories/tokens.repo');
 const profiles = require('../repositories/profiles.repo');
-const billing = require('../repositories/billing.repo');
 const entitlement = require('./entitlement.service');
 const sessions = require('./session.service');
 
@@ -34,7 +33,7 @@ async function register({ email, password, fullName, country }, meta) {
   try {
     out = await tx(async (c) => {
       const user = await users.insert({ email, passwordHash, fullName, country }, c);
-      await profiles.insert(user.id, { name: fullName.split(' ')[0] }, c); // default profile
+      await profiles.insert(user.id, { name: fullName.trim().split(/\s+/)[0].slice(0, 20) }, c); // default profile
       return { user, ...(await issueTokens(user, crypto.randomUUID(), c)) };
     });
   } catch (err) {
@@ -49,7 +48,7 @@ async function login({ email, password }, meta) {
   const row = await users.findByEmail(email);
   const ok = await bcrypt.compare(password, row ? row.passwordHash : DUMMY_HASH);
   if (!row || !ok) throw new HttpError(401, 'Invalid email or password', 'invalid_credentials');
-  const { passwordHash, deletedAt, ...user } = row; // eslint-disable-line no-unused-vars
+  const { passwordHash, ...user } = row; // eslint-disable-line no-unused-vars
   const out = { user, ...(await issueTokens(user, crypto.randomUUID())) };
   await sessions.create(user.id, out.sessionId, meta);
   return out;
@@ -98,13 +97,12 @@ async function deleteAccount(authUser, password) {
   if (!row || !(await bcrypt.compare(password, row.passwordHash))) {
     throw new HttpError(403, 'Password is incorrect', 'wrong_password');
   }
+  await sessions.revokeAll(authUser.id); // kill Redis sessions + refresh tokens first
   await tx(async (c) => {
     await users.lockById(authUser.id, c);
-    const sub = await billing.liveSubscription(authUser.id, { lock: true }, c);
-    if (sub) await billing.updateSubscription(sub.id, { status: 'expired', cancelAtPeriodEnd: true, canceledAt: new Date() }, c);
-    await users.softDelete(authUser.id, c);
+    await users.remove(authUser.id, c); // ON DELETE CASCADE removes profiles, subscriptions, payments, tokens
   });
-  await sessions.revokeAll(authUser.id);
+  await sessions.clear(authUser.id);
   await entitlement.invalidate(authUser.id);
 }
 

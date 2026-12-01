@@ -10,14 +10,14 @@ if (isProd && !env.JWT_SECRET) {
 module.exports = {
   isProd,
   port: Number(env.PORT || 5001),
-  databaseUrl: env.DATABASE_URL || 'postgres://postgres:netflix123@localhost:5432/netflix',
+  databaseUrl: env.DATABASE_URL || 'postgres://postgres:netflix123@localhost:5432/netflix_v2',
   redisUrl: env.REDIS_URL || 'redis://localhost:6379',
   jwtSecret: env.JWT_SECRET || 'dev-only-secret-change-me',
   accessTtlSeconds: Number(env.ACCESS_TOKEN_TTL_SECONDS || 900),
   refreshTtlDays: Number(env.REFRESH_TOKEN_TTL_DAYS || 30),
-  graceDays: Number(env.PAST_DUE_GRACE_DAYS || 7),
-  runRenewalWorker: env.RUN_RENEWAL_WORKER !== 'false',
-  renewalIntervalMs: Number(env.RENEWAL_INTERVAL_MS || 60000),
+  sessionTtlSeconds: Number(env.SESSION_TTL_SECONDS || 1800), // Redis "active sessions" hash: 30 min
+  runExpiryWorker: env.RUN_EXPIRY_WORKER !== 'false',
+  expiryIntervalMs: Number(env.EXPIRY_INTERVAL_MS || 60000),
   corsOrigins: (env.CORS_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean),
   maxProfiles: 5,
   entitlementCacheSeconds: 60,

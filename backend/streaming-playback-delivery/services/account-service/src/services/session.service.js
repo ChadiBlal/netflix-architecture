@@ -1,40 +1,47 @@
-// Active sessions live in Redis (see "Redis: Active sessions" in the architecture diagram):
-//   session:<userId>:<sid>  ->  JSON { sid, device, ip, createdAt, lastSeenAt }   (TTL = refresh token lifetime)
-// Postgres (refresh_tokens.session_id) remains the durable source of truth; if Redis is down,
-// sessions are still enforced and can still be listed (without device details).
+// Active sessions live in Redis (design slide "REDIS - Active Sessions"):
+//   key    session:user:<userId>      type HASH      TTL 30 min (SESSION_TTL_SECONDS), renewed on every login / refresh
+//   fields user_id, status, and one field "sid:<sessionId>" per device holding JSON { sid, device, ip, createdAt, lastSeenAt }
+//   e.g.   HSET session:user:101 user_id 101 status active   /   EXPIRE session:user:101 1800
+// PostgreSQL (refresh_token.session_id) stays the durable source of truth: if the Redis hash expires or
+// Redis is down, sessions are still enforced and still listed (just without device details).
 const config = require('../config');
 const cache = require('../redis');
 const { tx } = require('../db');
 const { HttpError } = require('../utils/errors');
 const tokens = require('../repositories/tokens.repo');
 
-const key = (userId, sid) => `session:${userId}:${sid}`;
-const ttl = () => config.refreshTtlDays * 86400;
+const key = (userId) => `session:user:${userId}`;
+const field = (sid) => `sid:${sid}`;
+
+async function write(userId, sid, data) {
+  try {
+    await cache.redis.multi()
+      .hset(key(userId), 'user_id', String(userId), 'status', 'active', field(sid), JSON.stringify(data))
+      .expire(key(userId), config.sessionTtlSeconds)
+      .exec();
+  } catch { /* Redis is optional */ }
+}
+
+async function readAll(userId) {
+  try {
+    const h = await cache.redis.hgetall(key(userId));
+    return Object.entries(h).filter(([f]) => f.startsWith('sid:')).map(([, v]) => JSON.parse(v));
+  } catch { return []; }
+}
 
 async function create(userId, sid, meta) {
   const now = new Date().toISOString();
-  await cache.set(key(userId, sid), JSON.stringify({ sid, device: meta.device, ip: meta.ip, createdAt: now, lastSeenAt: now }), ttl());
+  await write(userId, sid, { sid, device: meta.device, ip: meta.ip, createdAt: now, lastSeenAt: now });
 }
 
-// Called on every refresh: keeps the Redis entry alive and updates lastSeenAt.
+// Called on every refresh: keeps the Redis hash alive and updates lastSeenAt.
 async function touch(userId, sid, meta) {
-  const raw = await cache.get(key(userId, sid));
-  const s = raw ? JSON.parse(raw) : { sid, createdAt: new Date().toISOString() };
-  await cache.set(key(userId, sid), JSON.stringify({ ...s, device: meta.device ?? s.device, ip: meta.ip ?? s.ip, lastSeenAt: new Date().toISOString() }), ttl());
+  const s = (await readAll(userId)).find((x) => x.sid === sid) || { sid, createdAt: new Date().toISOString() };
+  await write(userId, sid, { ...s, device: meta.device ?? s.device, ip: meta.ip ?? s.ip, lastSeenAt: new Date().toISOString() });
 }
 
 async function list(userId, currentSid) {
-  const found = [];
-  try {
-    const { redis } = cache;
-    let cursor = '0';
-    do {
-      const [next, keys] = await redis.scan(cursor, 'MATCH', `session:${userId}:*`, 'COUNT', 100);
-      cursor = next;
-      if (keys.length) for (const raw of await redis.mget(keys)) if (raw) found.push(JSON.parse(raw));
-    } while (cursor !== '0');
-  } catch { /* Redis down: fall back to Postgres below */ }
-
+  const found = await readAll(userId);
   // Postgres is authoritative for which sessions are alive.
   const alive = new Map((await tokens.activeSessions(userId)).map((r) => [r.sessionId, r]));
   const out = found.filter((s) => alive.has(s.sid));
@@ -44,10 +51,10 @@ async function list(userId, currentSid) {
     .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
 }
 
-// Kills a session: refresh tokens revoked, Redis entry removed, and its access tokens denylisted.
+// Kills a session: refresh tokens revoked, Redis field removed, and its access tokens denylisted.
 async function revoke(userId, sid) {
   await tx((c) => tokens.revokeSession(userId, sid, c));
-  await cache.del(key(userId, sid));
+  try { await cache.redis.hdel(key(userId), field(sid)); } catch { /* Redis is optional */ }
   await cache.set(`deny:sid:${sid}`, '1', config.accessTtlSeconds);
 }
 
@@ -60,4 +67,7 @@ async function revokeAll(userId, exceptSid) {
   for (const s of await list(userId, exceptSid)) if (s.sid !== exceptSid) await revoke(userId, s.sid);
 }
 
-module.exports = { create, touch, list, revoke, revokeOne, revokeAll };
+// Removes the whole hash (used when the account is deleted).
+const clear = (userId) => cache.del(key(userId));
+
+module.exports = { create, touch, list, revoke, revokeOne, revokeAll, clear };

@@ -25,6 +25,7 @@ app.get(['/health', '/api/streaming/health'], async (req, res) => {
   res.status(ok ? 200 : 503).json(out);
 });
 
+app.use('/api/catalog', require('./routes/catalog.routes'));
 app.use('/api/streaming', require('./routes/streaming.routes'));
 app.use(notFound);
 app.use(errorHandler);
