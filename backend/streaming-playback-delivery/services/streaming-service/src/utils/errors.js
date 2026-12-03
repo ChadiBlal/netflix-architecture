@@ -1,3 +1,4 @@
+const { ZodError } = require('zod');
 class HttpError extends Error {
   constructor(status, message, code = 'error', details) {
     super(message);
@@ -12,6 +13,9 @@ function notFound(req, res) {
 }
 function errorHandler(err, req, res, next) {
   if (res.headersSent) return next(err);
+  if (err instanceof ZodError) {
+    return res.status(400).json({ error: { code: 'validation_error', message: 'Invalid request', details: err.issues } });
+  }
   const status = err.status || 500;
   if (status >= 500) console.error('[streaming-service]', err);
   res.status(status).json({

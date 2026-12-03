@@ -16,7 +16,7 @@ module.exports = {
   kafkaTopic: env.KAFKA_TOPIC || 'playback.events',
   cassandraContactPoints: (env.CASSANDRA_CONTACT_POINTS || 'localhost').split(',').map(x => x.trim()),
   cassandraLocalDatacenter: env.CASSANDRA_LOCAL_DATACENTER || 'datacenter1',
-  cassandraKeyspace: env.CASSANDRA_KEYSPACE || 'netflix_playback',
+  cassandraKeyspace: env.CASSANDRA_KEYSPACE || 'netflix_ops',
   mediaRoot: require('path').resolve(env.MEDIA_ROOT || './media'),
   playbackSessionTtlSeconds: Number(env.PLAYBACK_SESSION_TTL_SECONDS || 21600),
   progressMinIntervalSeconds: Number(env.PROGRESS_MIN_INTERVAL_SECONDS || 5),
