@@ -13,3 +13,14 @@ backend/streaming-playback-delivery/docker-compose.yml
 media/
 *.mp4
 frontend/node_modules/
+
+# Local rollback/export data (keep outside version control)
+/cassandra-backup/
+/rollback-backups/
+
+# Maven build output
+**/target/
+
+# Keep the media directory placeholder, but never commit video assets
+!/backend/streaming-playback-delivery/media/
+!/backend/streaming-playback-delivery/media/.gitkeep

@@ -35,7 +35,7 @@ async function validateProfile(profileId, accessToken) {
   });
   if (!response.ok) throw new HttpError(503, 'Could not validate the selected profile', 'profile_validation_unavailable');
   const body = await response.json();
-  if (!(body.profiles || []).some(profile => profile.id === profileId)) {
+  if (!(body.profiles || []).some(profile => String(profile.id) === String(profileId))) {
     throw new HttpError(404, 'Profile does not belong to this account', 'profile_not_found');
   }
 }

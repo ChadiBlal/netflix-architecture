@@ -6,6 +6,8 @@ const crypto = require('crypto');
 const { requireAuth } = require('../middleware/auth');
 const { asyncHandler, HttpError } = require('../utils/errors');
 const playback = require('../services/playback.service');
+const entitlementService = require('../services/entitlement.service');
+const cassandraDriver = require('cassandra-driver');
 const cassandra = require('../cassandra');
 const config = require('../config');
 const { redis } = require('../redis');
@@ -16,8 +18,8 @@ const { createReadStream, statSync } = fs;
 const id = z.string().min(1).max(120).regex(/^[a-zA-Z0-9_-]+$/);
 
 const startSchema = z.object({
-  videoId: id,
-  profileId: z.string().regex(/^\d{1,18}$/).optional(),
+  videoId: z.string().regex(/^\d{1,18}$/),
+  profileId: z.string().regex(/^\d{1,18}$/),
   durationSeconds: z.number().int().positive().max(24 * 60 * 60).optional()
 });
 
@@ -40,6 +42,8 @@ const stopSchema = z.object({
 });
 
 const historyQuery = z.object({
+  profileId: z.string().regex(/^\d{1,18}$/),
+  month: z.string().regex(/^\d{4}-\d{2}$/).optional(),
   limit: z.coerce.number().int().min(1).max(100).default(30),
   offset: z.coerce.number().int().min(0).max(10000).default(0)
 });
@@ -146,28 +150,27 @@ router.get('/playback/continue-watching', asyncHandler(async (req, res) => {
   res.json({ items: await playback.listContinueWatching(req.user.id) });
 }));
 
-// Cassandra history.
+// Cassandra history is profile-scoped in netflix_ops.viewing_history.
 router.get('/playback/history', asyncHandler(async (req, res) => {
-  const { limit, offset } = historyQuery.parse(req.query);
+  const { profileId, month: requestedMonth, limit, offset } = historyQuery.parse(req.query);
 
   if (offset !== 0) {
     throw new HttpError(400, 'Cassandra history uses cursor pagination; offset is not supported', 'offset_not_supported');
   }
 
-  const month = req.query.month
-    ? String(req.query.month)
-    : new Date().toISOString().slice(0, 7);
+  // The Cassandra partition key is profile_id, not the account user ID.
+  // Validate ownership before reading the profile's history.
+  const accessToken = req.headers.authorization.slice(7);
+  await entitlementService.validateProfile(profileId, accessToken);
 
-  if (!/^\d{4}-\d{2}$/.test(month)) {
-    throw new HttpError(400, 'month must use YYYY-MM format', 'invalid_month');
-  }
-
+  const month = requestedMonth || new Date().toISOString().slice(0, 7);
+  const profileKey = cassandraDriver.types.Long.fromString(profileId);
   const result = await cassandra.query(
-    'SELECT event_id, video_id, profile_id, event_type, position_seconds, duration_seconds, device, occurred_at FROM playback_events_by_user_month WHERE user_id = ? AND month_bucket = ? LIMIT ?',
-    [req.user.id, month, limit]
+    'SELECT profile_id, month_bucket, watched_on, title_id, completed, device, episode_id, last_watched_at, pct FROM viewing_history WHERE profile_id = ? AND month_bucket = ? LIMIT ?',
+    [profileKey, month, limit]
   );
 
-  res.json({ items: result.rows, month, limit });
+  res.json({ items: result.rows, profileId, month, limit });
 }));
 
 // HLS media route.
